@@ -1,0 +1,136 @@
+#include <LMotorController.h>
+#include "I2Cdev.h"
+#include "MPU6050_6Axis_MotionApps20.h"
+
+#if I2CDEV_IMPLEMENTATION == I2CDEV_ARDUINO_WIRE
+ #include "Wire.h"
+#endif
+
+// Start with these and tune similar to your PID values
+float K1 = 40.0;   // Gain for Theta (Angle error)
+float K2 = 2.0;    // Gain for Theta_dot (Angular Velocity)
+float K3 = 1.5;    // Gain for Integral of Theta (Drift correction)
+
+#define MIN_ABS_SPEED 30
+
+MPU6050 mpu;
+
+bool dmpReady = false; 
+uint8_t mpuIntStatus; 
+uint8_t devStatus; 
+uint16_t packetSize; 
+uint16_t fifoCount; 
+uint8_t fifoBuffer[64]; 
+
+Quaternion q; 
+VectorFloat gravity; 
+float ypr[3]; 
+
+// State Variables
+double setpoint = 182.0; 
+double currentAngle;
+double currentAngleVelocity;
+double accumulatedError = 0; 
+
+unsigned long lastTime;
+double lastAngle;
+
+double output; 
+
+double motorSpeedFactorLeft = 0.4;
+double motorSpeedFactorRight = 0.4;
+
+int ENA = 11;
+int IN1 = 7;
+int IN2 = 6;
+int IN3 = 5;
+int IN4 = 4;
+int ENB = 10;
+LMotorController motorController(ENA, IN1, IN2, ENB, IN3, IN4, motorSpeedFactorLeft, motorSpeedFactorRight);
+
+void setup()
+{
+ Serial.begin(115200);
+ Serial.println("Initializing State Feedback Controller...");
+
+ #if I2CDEV_IMPLEMENTATION == I2CDEV_ARDUINO_WIRE
+ Wire.begin();
+ TWBR = 24; 
+ #elif I2CDEV_IMPLEMENTATION == I2CDEV_BUILTIN_FASTWIRE
+ Fastwire::setup(400, true);
+ #endif
+
+ mpu.initialize();
+ devStatus = mpu.dmpInitialize();
+
+ mpu.setXGyroOffset(0);
+ mpu.setYGyroOffset(0);
+ mpu.setZGyroOffset(0);
+ mpu.setZAccelOffset(0); 
+
+ if (devStatus == 0)
+ {
+    mpu.setDMPEnabled(true);
+    mpuIntStatus = mpu.getIntStatus();
+    dmpReady = true;
+    packetSize = mpu.dmpGetFIFOPacketSize();
+    
+    lastTime = millis();
+    lastAngle = setpoint; 
+    
+    Serial.println("Setup Complete. Robot Active.");
+ }
+ else
+ {
+    Serial.print(F("DMP Initialization failed (code "));
+    Serial.print(devStatus);
+    Serial.println(F(")"));
+ }
+}
+
+void loop()
+{
+ if (!dmpReady) return;
+
+ fifoCount = mpu.getFIFOCount();
+
+ if (fifoCount >= packetSize) {
+    
+    if (fifoCount == 1024) {
+        mpu.resetFIFO();
+    } 
+    else {
+        mpu.getFIFOBytes(fifoBuffer, packetSize);
+        
+        mpu.dmpGetQuaternion(&q, fifoBuffer);
+        mpu.dmpGetGravity(&gravity, &q);
+        mpu.dmpGetYawPitchRoll(ypr, &q, &gravity);
+        
+        double input = ypr[1] * 180/M_PI + 180;
+        currentAngle = input;
+
+        unsigned long now = millis();
+        double dt = (now - lastTime) / 1000.0; // Convert to seconds
+        if(dt == 0) dt = 0.001; // Prevent divide by zero
+
+        currentAngleVelocity = (currentAngle - lastAngle) / dt;
+        
+        lastAngle = currentAngle;
+        lastTime = now;
+
+        // --- STATE FEEDBACK CONTROLLER CALCULATION ---
+        
+        double error = setpoint - currentAngle;
+        
+        accumulatedError += error * dt;
+        accumulatedError = constrain(accumulatedError, -100, 100); 
+
+        
+        output = (K1 * error) + (K3 * accumulatedError) - (K2 * currentAngleVelocity);
+
+        output = constrain(output, -255, 255);
+
+        motorController.move(output, MIN_ABS_SPEED);
+    }
+ }
+}
